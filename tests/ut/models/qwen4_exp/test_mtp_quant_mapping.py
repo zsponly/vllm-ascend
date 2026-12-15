@@ -35,6 +35,7 @@ def _make_long_context_config(
         max_model_len=draft_max_position_embeddings,
     )
     vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=draft_model_config,
         speculative_config=SimpleNamespace(
             target_model_config=target_model_config,
@@ -147,6 +148,7 @@ def test_draft_config_remaps_modelslim_description(monkeypatch) -> None:
         )
     )
     target_config = SimpleNamespace(
+        cache_config=SimpleNamespace(use_replayssm=False, use_kda_recoverssm=False),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(mtp_num_hidden_layers=1),
         ),
