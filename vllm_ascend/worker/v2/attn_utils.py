@@ -21,7 +21,6 @@
 import math
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -125,6 +124,7 @@ from vllm_ascend.worker.utils import (
 
 if TYPE_CHECKING:
     from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import SWAGroup
+    from vllm_ascend.ops.triton.packed_cache_slot_mapping import PackedSlotGroup
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 if not vllm_version_is("0.34.0"):
@@ -135,24 +135,6 @@ if not vllm_version_is("0.34.0"):
     from vllm_ascend.core.kv_cache_compat import bridge_attention_layout
 
 QSAMetadataBuilder = qsa_indexer.QSAIndexerMetadataBuilder
-
-
-# MRV2's upstream _dummy_run drops runner-specific kwargs such as``skip_gdn_state_update``
-_SKIP_RING_STATE_UPDATE: ContextVar[bool] = ContextVar("_SKIP_RING_STATE_UPDATE", default=False)
-
-
-@contextmanager
-def skip_ring_state_update(enabled: bool):
-    """Scope dummy runs that must not touch V4.1 compressor ring state."""
-    token = _SKIP_RING_STATE_UPDATE.set(enabled)
-    try:
-        yield
-    finally:
-        _SKIP_RING_STATE_UPDATE.reset(token)
-
-
-def ring_state_update_skipped() -> bool:
-    return _SKIP_RING_STATE_UPDATE.get()
 
 
 def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], minimum_page_size: int = 0) -> None:
@@ -408,7 +390,6 @@ def build_attn_metadata(
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
-    skip_ring_state_update: bool | None = None,
     req_ids_tensor: torch.Tensor | None = None,
     token_to_req: torch.Tensor | None = None,
     offload_dummy: bool = False,
@@ -422,8 +403,6 @@ def build_attn_metadata(
     pre_step_metadata_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
-    if skip_ring_state_update is None:
-        skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when
@@ -476,6 +455,9 @@ def build_attn_metadata(
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[Hashable, Any] = {}
     flashmla_swa_groups: list[SWAGroup] = []
+    packed_slot_groups: list[PackedSlotGroup] | None = (
+        [] if full_graph_mode and pcp_context is None and not for_cudagraph_capture else None
+    )
     kv_cache_groups = kv_cache_config.kv_cache_groups
     batch_tq_slots = uses_turboquant_groups(kv_cache_groups)
     formatted_slot_mappings = None
@@ -633,12 +615,12 @@ def build_attn_metadata(
                 )
                 attn_metadata_extra_kwargs.update(
                     num_actual_reqs=num_actual_reqs,
-                    skip_ring_state_update=skip_ring_state_update,
                     common_v41_metadata=common_v41_metadata,
                     common_v41_batch_metadata=common_v41_batch_metadata,
                     flashmla_swa_groups=flashmla_swa_groups
                     if pcp_context is None and not for_cudagraph_capture
                     else None,
+                    packed_slot_groups=packed_slot_groups,
                     v41_prefill_override=v41_prefill_override,
                     v41_smla_override=smla_override,
                     # Upstream capture prepares metadata with runtime mode
@@ -673,6 +655,10 @@ def build_attn_metadata(
                     attn_metadata[layer_name] = metadata
     # Builders queue compatible SWA groups so one launch can refresh their persistent
     # row buffers before graph replay. Capture builds each group with explicit tensor arguments.
+    if packed_slot_groups:
+        from vllm_ascend.ops.triton.packed_cache_slot_mapping import flush_packed_cache_slot_mappings
+
+        flush_packed_cache_slot_mappings(packed_slot_groups)
     if flashmla_swa_groups:
         from vllm_ascend.models.deepseek_v41.flashmla_kv.batch_swa import flush_swa_groups
 
@@ -1240,7 +1226,7 @@ def _allocate_kv_cache(
             k_tensor_size = (
                 num_blocks
                 * example_spec.sfa_dcp_replicated_indexer_size
-                * example_spec.block_size
+                * (example_spec.block_size // example_spec.indexer_cp_size)
                 * example_spec.num_kv_heads
                 * example_spec.head_size
                 * get_dtype_size(example_spec.dtype)
@@ -1249,7 +1235,7 @@ def _allocate_kv_cache(
                 scale_tensor_size = (
                     num_blocks
                     * example_spec.sfa_dcp_replicated_indexer_size
-                    * example_spec.block_size
+                    * (example_spec.block_size // example_spec.indexer_cp_size)
                     * example_spec.num_kv_heads
                     * example_spec.scale_dim
                     * get_dtype_size(example_spec.scale_dtype)
@@ -1851,11 +1837,10 @@ def _reshape_kv_cache_v2(
                 total_bytes = sum(part.numel() for part in raw_parts)
                 num_blocks, remainder = divmod(total_bytes, group_spec.page_size_bytes)
                 assert remainder == 0 and num_blocks >= kv_cache_config.num_blocks
-                assert group_spec.block_size % kernel_block_size == 0
+                local_block_size = group_spec.block_size // group_spec.indexer_cp_size
+                assert local_block_size % kernel_block_size == 0
 
-                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (
-                    group_spec.block_size // kernel_block_size
-                )
+                parts_per_block = group_spec.sfa_dcp_replicated_indexer_size * (local_block_size // kernel_block_size)
                 shape_args = (num_blocks * parts_per_block, kernel_block_size, group_spec.num_kv_heads)
                 shapes = [group.backend.get_kv_cache_shape(*shape_args, group_spec.head_size)]
                 dtypes = [group_spec.dtype]
@@ -2162,6 +2147,8 @@ def build_attn_metadata_factory(
     attn_state=None,
     parallel_config=None,
     offload_kwargs=None,
+    transform_model_metadata: Callable[[ModelSpecificAttnMetadata | None], ModelSpecificAttnMetadata | None]
+    | None = None,
 ):
     """Wrap build_attn_metadata with Ascend draft-model context.
 
@@ -2183,6 +2170,10 @@ def build_attn_metadata_factory(
             kwargs["seq_lens_np"] = seq_lens_cpu.numpy()
         if offload_kwargs is not None:
             kwargs.update(offload_kwargs)
+        if transform_model_metadata is not None:
+            kwargs["model_specific_attn_metadata"] = transform_model_metadata(
+                kwargs.get("model_specific_attn_metadata")
+            )
         return raw(*args, **kwargs)
 
     try:
