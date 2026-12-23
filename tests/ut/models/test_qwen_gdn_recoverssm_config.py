@@ -165,6 +165,7 @@ def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, mod
     from vllm.config import KVTransferConfig
 
     config = make_config()
+    config.cache_config.enable_prefix_caching = True
     config.model_config.hf_config = NS(architectures=[architecture])
     config.model_config.hf_text_config.model_type = model_type
     children = [
@@ -179,9 +180,16 @@ def test_qwen4_memcache_pd_requires_prefill_only_pooling(role, architecture, mod
     validate(config)
 
     store = transfer.kv_connector_extra_config["connectors"][1]
+    config.cache_config.enable_prefix_caching = False
     if role == "kv_producer":
+        with pytest.raises(ValueError, match="prefix caching"):
+            validate(config)
+        config.cache_config.enable_prefix_caching = True
+        store["kv_connector_extra_config"]["use_layerwise"] = True
+        validate(config)
         store["kv_connector_extra_config"]["backend"] = "mooncake"
     else:
+        validate(config)  # Decode contributes storage without local or external prefix lookup.
         store["kv_connector_extra_config"]["save_decode_cache"] = True
     with pytest.raises(ValueError, match="MemCache"):
         validate(config)
@@ -401,8 +409,10 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     from vllm.config import CacheConfig
 
     from vllm_ascend.models.qwen4_exp import mtp as qwen4_mtp
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSACompressedKeyCache
 
     cache = CacheConfig(use_replayssm=True)
+    cache.block_size = 64
     cache.use_kda_recoverssm = True
     draft_model = NS(architectures=["Qwen4ExpMTP"], hf_text_config=NS(model_type="qwen4_exp_mtp"), max_model_len=4096)
     target_model = NS(
@@ -425,3 +435,17 @@ def test_internal_qwen4_mtp_config_has_private_non_recovery_cache(monkeypatch):
     assert draft_cfg.cache_config is not cache
     assert not draft_cfg.cache_config.use_replayssm and not draft_cfg.cache_config.use_kda_recoverssm
     assert target_cfg.cache_config is cache and cache.use_replayssm and cache.use_kda_recoverssm
+
+    # The hybrid planner finalizes the target block size after MTP construction.
+    draft_cfg.compilation_config = NS(static_forward_context={})
+    index = AscendQSACompressedKeyCache(
+        vllm_config=draft_cfg,
+        cache_config=draft_cfg.cache_config,
+        prefix="mtp.layers.36.self_attn.indexer.compressed_key_cache",
+        head_size=128,
+        dtype=torch.bfloat16,
+        compress_ratio=4,
+    )
+    cache.block_size = 1280
+    assert index.get_kv_cache_config(target_cfg).spec.block_size == cache.block_size
+    assert not draft_cfg.cache_config.use_replayssm

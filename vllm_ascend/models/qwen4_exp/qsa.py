@@ -1880,6 +1880,15 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
         self.large_indexer_pages = _large_indexer_pages_allowed(vllm_config)
         super().__init__(vllm_config=vllm_config, **kwargs)
 
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        config = super().get_kv_cache_config(vllm_config)
+        # MTP isolates its recovery flags before hybrid planning finalizes the
+        # block size. Its compressed keys share pages with the planned QSA layer.
+        block_size = vllm_config.cache_config.block_size
+        if config.spec.block_size != block_size:
+            return replace(config, spec=replace(config.spec, block_size=block_size))
+        return config
+
     def get_attn_backend(self) -> type[AttentionBackend]:
         block_size = self.cache_config.block_size
         if block_size and block_size % QSA_INDEXER_KERNEL_BLOCK_SIZE == 0 and self.large_indexer_pages:
