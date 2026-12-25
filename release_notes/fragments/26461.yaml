@@ -1,0 +1,7 @@
+pr: 26461
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen GDN RecoverSSM startup failures when using MemCache pooling
+      with Mooncake P/D transfer or when the MTP index and QSA cache selected
+      different block sizes.

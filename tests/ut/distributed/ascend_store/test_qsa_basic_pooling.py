@@ -263,18 +263,22 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
     ple = LegacyMambaSpec(
         block_size=128, mamba_type=MambaAttentionBackendEnum.SHORT_CONV, shapes=((2, 4),), dtypes=(torch.float16,)
     )
+    gdn_layer, ple_layer = "model.layers.1.linear_attn", "model.ple"
     groups = [
         KVCacheGroupSpec(["model.layers.0.self_attn.attn"], main),
         KVCacheGroupSpec(["model.layers.0.self_attn.indexer.raw_key_cache"], raw),
         KVCacheGroupSpec(["model.layers.0.self_attn.indexer.compressed_key_cache"], compressed),
-        KVCacheGroupSpec(["model.layers.1.linear_attn"], gdn),
-        KVCacheGroupSpec(["model.ple"], ple),
+        KVCacheGroupSpec([gdn_layer], gdn),
+        KVCacheGroupSpec([ple_layer], ple),
     ]
     blocks = 5
     layout = build_qwen4_kv_cache_layout(groups, blocks)
     private_offset = layout.slot_backing_size + 64
     size = private_offset + blocks * 16 + 64
     source, destination = (np.full(size, 90, dtype=np.uint8) for _ in range(2))
+
+    # The compressed index travels with QSA, so five layout groups use four transfer groups.
+    qsa_group, raw_group, gdn_group, ple_group = range(4)
 
     def views(array):
         backing = torch.from_numpy(array)
@@ -291,26 +295,34 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
 
         shared = layout.region("r0")
         return {
-            0: [
+            qsa_group: [
                 view(torch.float16, (128, 1, 8), 0, shared.block_stride),
                 view(torch.float16, (128, 1, 8), 2048, shared.block_stride),
                 view(torch.float16, (32, 1, 4), layout.region("r5").offset),
             ],
-            1: [view(torch.float16, (8, 1, 4), layout.region("r4").offset)],
-            2: layout.bind_owner_views("model.layers.1.linear_attn", backing, 128, 128, layerwise_reuse=False),
-            3: [view(torch.float16, (2, 4), private_offset)],
+            raw_group: [view(torch.float16, (8, 1, 4), layout.region("r4").offset)],
+            gdn_group: layout.bind_owner_views(gdn_layer, backing, 128, 128, layerwise_reuse=False),
+            ple_group: [view(torch.float16, (2, 4), private_offset)],
         }
 
     source_views, target_views = views(source), views(destination)
     # QSA and GDN deliberately alias physical pages. Their live block IDs
     # must be disjoint, as enforced by the shared scheduler block pool.
-    mappings = {0: ([1, 4], [0, 2]), 1: ([1, 4], [0, 2]), 2: ([0, 3], [1, 4]), 3: ([0, 3], [1, 4])}
+    mappings = {
+        qsa_group: ([1, 4], [0, 2]),
+        raw_group: ([1, 4], [0, 2]),
+        gdn_group: ([0, 3], [1, 4]),
+        ple_group: ([0, 3], [1, 4]),
+    }
     for group_id, (source_ids, _) in mappings.items():
         for tensor_id, tensor in enumerate(source_views[group_id]):
             for block_id in source_ids:
                 tensor[block_id].fill_(group_id * 11 + tensor_id + block_id + 1)
 
-    if recover:
+    def transfer_views(pages):
+        if not recover:
+            return pages
+
         from vllm_ascend.models.qwen4_exp.model import AscendQwen4ExpForCausalLM
 
         worker = worker_factory(backend_name)
@@ -319,13 +331,11 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker.get_model_cls",
             return_value=AscendQwen4ExpForCausalLM,
         ):
-            for pages in (source_views, target_views):
-                local = {"model.layers.1.linear_attn": pages[2], "model.ple": pages[3]}
-                exported = worker._recoverssm_store_caches(local)
-                pages[2], pages[3] = exported["model.layers.1.linear_attn"], exported["model.ple"]
-                assert len(local["model.layers.1.linear_attn"]) == 3
-                assert pages[2] == tuple(local["model.layers.1.linear_attn"][:2])
-                assert pages[3] == tuple(local["model.ple"])
+            exported = worker._recoverssm_store_caches({gdn_layer: pages[gdn_group], ple_layer: pages[ple_group]})
+        assert len(pages[gdn_group]) == 3
+        assert exported[gdn_layer] == tuple(pages[gdn_group][:2])
+        assert exported[ple_layer] == tuple(pages[ple_group])
+        return {**pages, gdn_group: exported[gdn_layer], ple_group: exported[ple_layer]}
 
     def database(cache_views):
         result = ChunkedTokenDatabase([KeyMetadata("next", 0, 0, 0)], [128, 8, 128, 128], None)
@@ -342,20 +352,24 @@ def test_packed_qsa_gdn_pages_restore_disjoint_live_block_ids(backend_name, reco
         )
         return result
 
-    source_db, target_db = database(source_views), database(target_views)
+    source_db, target_db = database(transfer_views(source_views)), database(transfer_views(target_views))
     keys, source_rows, target_rows = [], [], []
     expected = destination.copy()
     expected_views = views(expected)
     for group_id, (source_ids, target_ids) in mappings.items():
+        # Build the expected bytes from logical pages, independently of the transfer descriptors.
+        components = source_views[group_id]
+        if recover and group_id == gdn_group:
+            conv, checkpoint, _replay = components
+            components = (conv, checkpoint)
+        tokens = 8 if group_id == raw_group else 128
         for index, (source_id, target_id) in enumerate(zip(source_ids, target_ids, strict=True)):
             keys.append(f"{group_id}-{index}")
-            tokens = 8 if group_id == 1 else 128
             src = source_db.prepare_value(0, tokens, [], kv_cache_group_id=group_id, block_id=source_id)
             dst = target_db.prepare_value(0, tokens, [], kv_cache_group_id=group_id, block_id=target_id)
             source_rows.append(src)
             target_rows.append(dst)
-            # Build the expected bytes from logical pages, independently of the transfer descriptors.
-            for component, tensor in enumerate(source_views[group_id]):
+            for component, tensor in enumerate(components):
                 expected_views[group_id][component][target_id].copy_(tensor[source_id])
 
     store = BufferStore([source, destination])
